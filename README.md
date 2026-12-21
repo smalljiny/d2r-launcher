@@ -58,3 +58,9 @@ Battle.net 런처 없이 계정별로 Diablo II: Resurrected를 바로 실행합
 - **토큰 로그인이 실패하는 경우**: 토큰이 만료됐을 수 있습니다. [토큰 받기]로 새 토큰을 받아 다시 저장하세요.
 - **비밀번호 로그인이 실패하는 경우**: 계정에 OTP가 연결돼 있으면 비밀번호 방식은 동작하지 않습니다. 토큰 방식으로 바꾸세요.
 - **"계정을 알 수 없는 D2R"이 표시되는 경우**: Battle.net 런처로 켠 클라이언트입니다. 이 클라이언트가 켜져 있어도 런처는 그 핸들을 해제한 뒤 다음 계정을 실행합니다.
+
+## 라이선스
+
+[MIT](LICENSE)
+
+Diablo, Diablo II: Resurrected, Battle.net은 Blizzard Entertainment의 상표입니다. 이 프로젝트는 Blizzard와 관계가 없습니다.
