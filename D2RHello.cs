@@ -41,6 +41,12 @@ public class D2RHelloException : Exception
     {
         get { return Code == D2RHello.NTE_NO_KEY || Code == D2RHello.NTE_BAD_KEYSET; }
     }
+
+    /// <summary>감싼 데이터가 이 키로 풀리지 않는다 (vault.json 손상, 다른 키로 감싼 값).</summary>
+    public bool BadData
+    {
+        get { return Code == D2RHello.NTE_BAD_DATA; }
+    }
 }
 
 public static class D2RHello
@@ -68,7 +74,7 @@ public static class D2RHello
     public const int ERROR_CANCELLED = unchecked((int)0x800704C7);
     public const int NTE_NO_KEY = unchecked((int)0x8009000D);
     public const int NTE_BAD_KEYSET = unchecked((int)0x80090016);
-    const int NTE_BAD_DATA = unchecked((int)0x80090005);
+    public const int NTE_BAD_DATA = unchecked((int)0x80090005);
     const int NTE_INVALID_HANDLE = unchecked((int)0x80090026);
     const int TPM_20_E_HANDLE = unchecked((int)0x8028008B);
     const int TPM_20_E_SIZE = unchecked((int)0x80280095);
@@ -95,9 +101,6 @@ public static class D2RHello
     static extern int NCryptFinalizeKey(IntPtr key, int flags);
 
     [DllImport("ncrypt.dll")]
-    static extern int NCryptDeleteKey(IntPtr key, int flags);
-
-    [DllImport("ncrypt.dll")]
     static extern int NCryptFreeObject(IntPtr handle);
 
     [DllImport("ncrypt.dll", CharSet = CharSet.Unicode)]
@@ -119,14 +122,23 @@ public static class D2RHello
     static extern bool AllowSetForegroundWindow(int processId);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern IntPtr FindWindowW(string className, string windowName);
+    static extern IntPtr FindWindowExW(IntPtr parent, IntPtr childAfter, string className, string windowName);
+
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr window);
 
     [DllImport("user32.dll")]
     static extern bool SetForegroundWindow(IntPtr window);
 
     static string Sid
     {
-        get { return WindowsIdentity.GetCurrent().User.Value; }
+        get
+        {
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+            {
+                return identity.User.Value;
+            }
+        }
     }
 
     // KeePassWinHello와 같은 형식: "<SID>//<도메인>/<하위 도메인>/<이름>"
@@ -158,6 +170,7 @@ public static class D2RHello
         }
         try
         {
+            // 돌려받는 문자열의 해제 방법이 문서화되어 있지 않아 해제하지 않는다 (프로세스당 한두 번 호출).
             IntPtr name;
             int status = NgcGetDefaultDecryptionKeyName(Sid, 0, 0, out name);
             if (status < 0 || name == IntPtr.Zero || string.IsNullOrEmpty(Marshal.PtrToStringUni(name)))
@@ -265,32 +278,6 @@ public static class D2RHello
         }
     }
 
-    /// <summary>Hello 키를 지운다. 없으면 아무것도 하지 않는다.</summary>
-    public static void DeleteKey()
-    {
-        IntPtr provider = OpenProvider();
-        try
-        {
-            IntPtr key;
-            int status = NCryptOpenKey(provider, out key, KeyName, 0, 0);
-            if (status == NTE_NO_KEY || status == NTE_BAD_KEYSET)
-            {
-                return;
-            }
-            Check(status, "Hello 키 열기");
-            int deleted = NCryptDeleteKey(key, 0);   // 성공하면 핸들도 해제된다.
-            if (deleted < 0)
-            {
-                NCryptFreeObject(key);
-                Check(deleted, "Hello 키 지우기");
-            }
-        }
-        finally
-        {
-            NCryptFreeObject(provider);
-        }
-    }
-
     static void SetInt(IntPtr key, string property, int value)
     {
         byte[] bytes = BitConverter.GetBytes(value);
@@ -316,7 +303,20 @@ public static class D2RHello
     }
 
     // Windows 보안 확인 창이 런처 뒤에 뜨는 경우가 있어, 잠시 찾아서 앞으로 가져온다.
-    // 창 제목은 언어마다 다르므로 클래스 이름으로만 찾는다.
+    // 창 제목은 언어마다 다르므로 클래스 이름으로만 찾고, 숨겨진 채 미리 만들어진 창은 건너뛴다.
+    static IntPtr FindVisiblePrompt()
+    {
+        IntPtr window = IntPtr.Zero;
+        while ((window = FindWindowExW(IntPtr.Zero, window, "Credential Dialog Xaml Host", null)) != IntPtr.Zero)
+        {
+            if (IsWindowVisible(window))
+            {
+                return window;
+            }
+        }
+        return IntPtr.Zero;
+    }
+
     sealed class StopFlag : IDisposable
     {
         public volatile bool Stopped;
@@ -331,7 +331,7 @@ public static class D2RHello
         {
             for (int i = 0; i < 40 && !done.Stopped; i++)
             {
-                IntPtr window = FindWindowW("Credential Dialog Xaml Host", null);
+                IntPtr window = FindVisiblePrompt();
                 if (window != IntPtr.Zero)
                 {
                     SetForegroundWindow(window);

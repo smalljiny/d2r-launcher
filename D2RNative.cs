@@ -5,7 +5,7 @@
 //   1. D2R 프로세스가 가진 "DiabloII Check For Other Instances" 이벤트 핸들을 닫아
 //      다음 클라이언트가 뜰 수 있게 한다 (handle.exe와 같은 방식, 같은 사용자라 관리자 권한 불필요).
 //   2. D2R 메인 창의 제목을 읽고 바꾼다.
-//   3. 창을 앞으로 가져오거나 닫기(WM_CLOSE)를 요청한다.
+//   3. 창을 앞으로 가져오거나 닫기(WM_CLOSE)를 요청한다. (런처 자신의 창 포함)
 // 네트워크, 파일, 레지스트리 접근은 없다.
 
 using System;
@@ -86,6 +86,18 @@ public static class D2RNative
 
     [DllImport("user32.dll")]
     static extern bool SetForegroundWindow(IntPtr window);
+
+    [DllImport("user32.dll")]
+    static extern bool AllowSetForegroundWindow(int processId);
+
+    /// <summary>
+    /// 다른 프로세스가 창을 앞으로 가져올 수 있게 허락한다. 런처를 중복 실행했을 때,
+    /// 사용자가 실행한 두 번째 프로세스가 이미 떠 있는 런처에 포그라운드 권한을 넘기는 데 쓴다.
+    /// </summary>
+    public static void AllowAnyForeground()
+    {
+        AllowSetForegroundWindow(-1);   // ASFW_ANY
+    }
 
     // ---------------------------------------------------------------- 단일 실행 핸들
 

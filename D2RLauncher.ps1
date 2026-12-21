@@ -57,6 +57,7 @@ $script:GuiMode = $false
 $script:Launching = $null
 $script:StatusSink = $null
 $script:MasterKey = $null   # Windows Hello로 푼 마스터 키. 런처가 실행 중인 동안만 메모리에 있다.
+$script:DialogOwner = $null # GUI 메인 창. 메시지 상자를 이 창의 모달로 띄워 뒤의 창을 조작하지 못하게 한다.
 
 if (-not [Environment]::Is64BitProcess) {
     throw '64비트 PowerShell에서 실행해야 합니다.'
@@ -81,9 +82,18 @@ function Write-Info([string]$Message) {
     if ($script:StatusSink) { & $script:StatusSink $Message } else { Write-Host $Message }
 }
 
+# 메인 창이 보이면 그 창을 소유자로 해서 모달로 띄운다 (트레이에 숨어 있으면 소유자 없이).
+function Show-Message([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Information') {
+    $owner = $script:DialogOwner
+    if ($owner -and -not $owner.IsDisposed -and $owner.Visible) {
+        return [Windows.Forms.MessageBox]::Show($owner, $Text, 'D2R 런처', $Buttons, $Icon)
+    }
+    return [Windows.Forms.MessageBox]::Show($Text, 'D2R 런처', $Buttons, $Icon)
+}
+
 function Show-Error([string]$Message) {
     Write-Log "오류: $Message"
-    [void][Windows.Forms.MessageBox]::Show($Message, 'D2R 런처', 'OK', 'Error')
+    [void](Show-Message $Message 'OK' 'Error')
 }
 
 # GUI에서는 창이 멈추지 않도록 기다리는 동안 메시지를 처리한다.
@@ -157,7 +167,7 @@ function New-Account {
         Name      = ''
         Auth      = 'Token'      # Token | Password
         Email     = ''
-        Secret    = ''           # DPAPI로 암호화된 비밀번호 또는 토큰
+        Secret    = ''           # Windows Hello 마스터 키로 암호화된 비밀번호 또는 토큰 ("hello:v1:...")
         Region    = 'KR'
         GamePath  = ''
         ExtraArgs = ''
@@ -271,15 +281,14 @@ function Reset-SealedSecrets {
     foreach ($a in $accounts) { if ([D2RHello]::IsSealed($a.Secret)) { $a.Secret = '' } }
     Save-Accounts $accounts
     if (Test-Path $VaultPath) { Remove-Item -LiteralPath $VaultPath }
-    Write-Log 'Hello 키를 찾을 수 없어 저장된 토큰/비밀번호를 초기화함'
+    Write-Log 'Hello 키를 쓸 수 없어 저장된 토큰/비밀번호를 초기화함'
 }
 
 function New-Vault([IntPtr]$Owner) {
-    $answer = [Windows.Forms.MessageBox]::Show(
+    $answer = Show-Message (
         "계정 정보를 Windows Hello로 보호하는 키를 만듭니다.`n`n" +
         "이어서 뜨는 'Windows 보안' 창에서 PIN 또는 지문으로 확인하세요.`n" +
-        "키는 처음 한 번만 만들고, 이후에는 런처를 열 때 한 번씩 확인합니다.",
-        'D2R 런처', 'OKCancel', 'Information')
+        "키는 처음 한 번만 만들고, 이후에는 런처를 열 때 한 번씩 확인합니다.") 'OKCancel' 'Information'
     if ($answer -ne 'OK') { throw (New-Object OperationCanceledException) }
     try {
         [D2RHello]::CreateKey($Owner, 'D2R 런처: 계정 정보를 보호할 키를 만듭니다.')
@@ -294,13 +303,18 @@ function New-Vault([IntPtr]$Owner) {
     return , $master
 }
 
+function Get-LegacyAccounts($Accounts) {
+    return @($Accounts | Where-Object { $_.Secret -and -not [D2RHello]::IsSealed($_.Secret) })
+}
+
 # 이전 버전의 DPAPI 값을 Hello 방식으로 옮긴다. 원래 파일은 백업으로 남겨 둔다.
 function Convert-LegacySecrets {
     $accounts = Get-Accounts
-    $legacy = @($accounts | Where-Object { $_.Secret -and -not [D2RHello]::IsSealed($_.Secret) })
+    $legacy = @(Get-LegacyAccounts $accounts)
     if ($legacy.Count -eq 0) { return }
     if (-not (Test-Path $LegacyBackupPath)) { Copy-Item -LiteralPath $StorePath -Destination $LegacyBackupPath }
     $moved = 0
+    $failed = @()
     foreach ($a in $legacy) {
         try {
             $plain = Unprotect-LegacySecret $a.Secret
@@ -308,11 +322,18 @@ function Convert-LegacySecrets {
             $plain = $null
             $moved++
         } catch {
+            $failed += $a.Name
             Write-Log "$($a.Name) : 이전 방식의 토큰/비밀번호를 옮기지 못함 - $($_.Exception.Message)"
         }
     }
-    Save-Accounts $accounts
-    Write-Info "계정 $moved 개의 토큰/비밀번호를 Windows Hello 보호로 옮겼습니다."
+    if ($moved -gt 0) {
+        Save-Accounts $accounts
+        Write-Info "계정 $moved 개의 토큰/비밀번호를 Windows Hello 보호로 옮겼습니다."
+    }
+    if ($failed.Count -gt 0) {
+        [void](Show-Message ("다음 계정의 토큰/비밀번호를 옮기지 못했습니다: $($failed -join ', ')`n`n" +
+                "[계정 설정]에서 토큰이나 비밀번호를 다시 입력해 저장하세요.") 'OK' 'Warning')
+    }
 }
 
 # 런처를 열 때 한 번 호출한다. Windows Hello 확인으로 마스터 키를 풀어 메모리에 둔다.
@@ -323,30 +344,44 @@ function Unlock-Vault([IntPtr]$Owner) {
     if ($reason) { throw "Windows Hello를 사용할 수 없어 런처를 열 수 없습니다.`n`n$reason" }
 
     $vault = Read-Vault
-    $state = [D2RHello]::KeyState()
+    $state = [D2RHello]::KeyState()   # 1 = 정상, 0 = 없음, -1 = 조건 불만족, -2 = vault.json과 맞지 않음(아래에서 판정)
     if ($vault -and $state -eq 1) {
-        $wrapped = [Convert]::FromBase64String($vault.WrappedKey)
-        while (-not $script:MasterKey) {
+        $wrapped = $null
+        try {
+            $wrapped = [Convert]::FromBase64String($vault.WrappedKey)
+        } catch {
+            Write-Log "vault.json의 키 값이 손상됨: $($_.Exception.Message)"
+            $state = -2
+        }
+        while ($wrapped -and -not $script:MasterKey) {
             try {
                 $script:MasterKey = [D2RHello]::Unwrap($wrapped, $Owner, 'D2R 런처: 저장된 계정 정보를 엽니다.')
             } catch {
                 $he = Get-HelloError $_
                 if ($he -and $he.Cancelled) {
-                    $answer = [Windows.Forms.MessageBox]::Show('Windows Hello 확인이 취소되었습니다. 다시 시도할까요?', 'D2R 런처', 'RetryCancel', 'Question')
+                    $answer = Show-Message 'Windows Hello 확인이 취소되었습니다. 다시 시도할까요?' 'RetryCancel' 'Question'
                     if ($answer -ne 'Retry') { throw (New-Object OperationCanceledException) }
                 } elseif ($he -and $he.NoKey) {
                     $state = 0
+                    break
+                } elseif ($he -and $he.BadData) {
+                    Write-Log 'vault.json의 키를 현재 Hello 키로 풀 수 없음'
+                    $state = -2
                     break
                 } else {
                     throw
                 }
             }
         }
+        if ($script:MasterKey -and $script:MasterKey.Length -ne 32) {
+            Write-Log "vault.json에서 푼 키의 길이가 맞지 않음 ($($script:MasterKey.Length))"
+            Lock-Vault
+            $state = -2
+        }
         if ($script:MasterKey) {
-            if ($script:MasterKey.Length -ne 32) { $script:MasterKey = $null; throw "vault.json이 손상되었습니다: $VaultPath" }
             Write-Log 'Windows Hello로 잠금 해제'
-            # 새 방식으로 잠금 해제가 한 번 성공했으므로 이전 방식 백업은 더 필요 없다.
-            if (Test-Path $LegacyBackupPath) {
+            # 새 방식으로 잠금 해제가 성공했고 옮기지 못한 값도 없으면 이전 방식 백업은 더 필요 없다.
+            if ((Test-Path $LegacyBackupPath) -and @(Get-LegacyAccounts (Get-Accounts)).Count -eq 0) {
                 Remove-Item -LiteralPath $LegacyBackupPath
                 Write-Log '이전 방식(DPAPI) 백업 파일 삭제'
             }
@@ -355,12 +390,12 @@ function Unlock-Vault([IntPtr]$Owner) {
 
     if (-not $script:MasterKey) {
         if (($vault -and $state -ne 1) -or (Test-SealedSecrets)) {
-            $answer = [Windows.Forms.MessageBox]::Show(
+            $answer = Show-Message (
                 "Windows Hello 키를 찾을 수 없거나 사용할 수 없습니다.`n" +
-                "Windows Hello PIN을 재설정했거나 Windows를 다시 설치하면 생길 수 있습니다.`n`n" +
+                "Windows Hello PIN을 재설정했거나 Windows를 다시 설치했을 때, 또는 키 파일이 손상되었을 때 생길 수 있습니다.`n" +
+                "키 파일: $VaultPath`n`n" +
                 "저장된 토큰과 비밀번호를 지우고 새 키를 만들까요?`n" +
-                "(계정 이름, 서버, 게임 폴더 설정은 그대로 남습니다.)",
-                'D2R 런처', 'YesNo', 'Warning')
+                "(계정 이름, 서버, 게임 폴더 설정은 그대로 남습니다.)") 'YesNo' 'Warning'
             if ($answer -ne 'Yes') { throw (New-Object OperationCanceledException) }
             Reset-SealedSecrets
         }
@@ -551,7 +586,8 @@ function Stop-Account($Accounts, $Account) {
 
 # ======================================================================== GUI: 계정 설정
 
-function Show-AccountEditor {
+# 메인 창을 소유자로 받아 모달로 연다. 열려 있는 동안 메인 창과 트레이 메뉴는 잠긴다(호출하는 쪽에서 Busy 처리).
+function Show-AccountEditor($Owner) {
     $accounts = Get-Accounts
     $installs = Get-GameInstalls
 
@@ -681,7 +717,7 @@ function Show-AccountEditor {
     $btnDelete.Add_Click({
             if ($listBox.SelectedIndex -lt 0) { return }
             $a = $accounts[$listBox.SelectedIndex]
-            $answer = [Windows.Forms.MessageBox]::Show("'$($a.Name)' 계정을 삭제할까요?", '계정 설정', 'YesNo', 'Question')
+            $answer = [Windows.Forms.MessageBox]::Show($form, "'$($a.Name)' 계정을 삭제할까요?", '계정 설정', 'YesNo', 'Question')
             if ($answer -ne 'Yes') { return }
             $accounts.Remove($a)
             Save-Accounts $accounts
@@ -693,7 +729,7 @@ function Show-AccountEditor {
             $edge = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
             if (Test-Path $edge) { Start-Process -FilePath $edge -ArgumentList '--inprivate', $TokenLoginUrl }
             else { Start-Process $TokenLoginUrl }
-            [void][Windows.Forms.MessageBox]::Show(
+            [void][Windows.Forms.MessageBox]::Show($form,
                 "브라우저에서 이 계정으로 로그인하세요.`n`n" +
                 "로그인이 끝나면 '사이트에 연결할 수 없음' 같은 페이지로 이동합니다. 정상입니다.`n" +
                 "그 페이지의 주소(http://localhost:0/?ST=...) 전체를 복사해서 토큰 칸에 붙여넣으세요.`n`n" +
@@ -745,15 +781,15 @@ function Show-AccountEditor {
                 Save-Accounts $accounts
                 & $refreshList
                 $listBox.SelectedIndex = $accounts.IndexOf($a)
-                [void][Windows.Forms.MessageBox]::Show("'$name' 계정을 저장했습니다.", '계정 설정', 'OK', 'Information')
+                [void][Windows.Forms.MessageBox]::Show($form, "'$name' 계정을 저장했습니다.", '계정 설정', 'OK', 'Information')
             } catch {
-                [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, '계정 설정', 'OK', 'Warning')
+                [void][Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, '계정 설정', 'OK', 'Warning')
             }
         })
 
     & $refreshList
     if ($accounts.Count -gt 0) { $listBox.SelectedIndex = 0 } else { & $newAccount }
-    [void]$form.ShowDialog()
+    if ($Owner) { [void]$form.ShowDialog($Owner) } else { [void]$form.ShowDialog() }
     $form.Dispose()
 }
 
@@ -774,6 +810,7 @@ function Show-MainWindow {
     $guiMutex = New-Object System.Threading.Mutex($true, 'Local\D2RLauncher.Gui', [ref]$createdNew)
     $showEvent = New-Object System.Threading.EventWaitHandle($false, 'AutoReset', 'Local\D2RLauncher.Show')
     if (-not $createdNew) {
+        [D2RNative]::AllowAnyForeground()   # 떠 있는 런처가 창을 앞으로 가져올 수 있게
         [void]$showEvent.Set()
         $showEvent.Dispose()
         $guiMutex.Dispose()
@@ -792,6 +829,7 @@ function Show-MainWindow {
     $form.AutoSize = $true
     $form.AutoSizeMode = 'GrowAndShrink'
     $form.Padding = New-Object Windows.Forms.Padding(12)
+    $script:DialogOwner = $form
     $firstExe = Get-GameInstalls | Select-Object -First 1
     if ($firstExe) { try { $form.Icon = [Drawing.Icon]::ExtractAssociatedIcon((Join-Path $firstExe 'D2R.exe')) } catch { } }
 
@@ -827,6 +865,7 @@ function Show-MainWindow {
     $tray.Text = 'D2R 런처'
     $menu = New-Object Windows.Forms.ContextMenuStrip
     $menu.Font = New-Object Drawing.Font('Malgun Gothic', 9.5)
+    $menuBoldFont = New-Object Drawing.Font($menu.Font, [Drawing.FontStyle]::Bold)
     $tray.ContextMenuStrip = $menu
 
     $showForm = {
@@ -837,7 +876,7 @@ function Show-MainWindow {
 
     $exitApp = {
         if ($ui.Busy -and $script:MasterKey) {
-            [void][Windows.Forms.MessageBox]::Show('계정을 실행하는 중입니다. 끝난 뒤에 종료하세요.', 'D2R 런처', 'OK', 'Information')
+            [void](Show-Message '계정 실행이나 계정 설정이 진행 중입니다. 끝난 뒤에 종료하세요.')
             return
         }
         $ui.Exiting = $true
@@ -896,7 +935,7 @@ function Show-MainWindow {
             $btnStart.Add_Click({ & $startByName $this.Tag })
             $btnStop.Add_Click({
                     $n = $this.Tag
-                    $answer = [Windows.Forms.MessageBox]::Show("'$n' 게임을 종료할까요?", 'D2R 런처', 'YesNo', 'Question')
+                    $answer = Show-Message "'$n' 게임을 종료할까요?" 'YesNo' 'Question'
                     if ($answer -eq 'Yes') { & $invokeSafe { Stop-Account $ui.Accounts (Find-Account $ui.Accounts $n) } }
                 })
             $grid.Controls.Add($lblName, 0, $r)
@@ -948,9 +987,10 @@ function Show-MainWindow {
     # 트레이 메뉴는 열 때마다 현재 상태로 다시 만든다.
     $menu.Add_Opening({
             param($sender, $e)
+            foreach ($old in @($menu.Items)) { $old.Dispose() }
             $menu.Items.Clear()
             $open = New-Object Windows.Forms.ToolStripMenuItem('열기')
-            $open.Font = New-Object Drawing.Font($menu.Font, [Drawing.FontStyle]::Bold)
+            $open.Font = $menuBoldFont
             $open.Add_Click({ & $showForm })
             [void]$menu.Items.Add($open)
             [void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
@@ -983,9 +1023,17 @@ function Show-MainWindow {
     $btnAll.Add_Click({ & $invokeSafe { Start-OfflineAccounts $ui.Accounts } })
     $btnSettings.Add_Click({
             if ($ui.Busy) { return }
-            Show-AccountEditor
-            & $buildRows
+            $ui.Busy = $true   # 설정 창이 열려 있는 동안 트레이 메뉴의 실행·종료도 막는다
             & $refreshStatus
+            try {
+                Show-AccountEditor $form
+            } catch {
+                Show-Error $_.Exception.Message
+            } finally {
+                $ui.Busy = $false
+                & $buildRows
+                & $refreshStatus
+            }
         })
 
     $timer = New-Object Windows.Forms.Timer
@@ -1010,6 +1058,8 @@ function Show-MainWindow {
                 $form.Close()
                 return
             }
+            # 잠금 해제 중에 값이 옮겨지거나 초기화되었을 수 있으므로 계정 목록을 다시 읽는다.
+            & $buildRows
             $ui.Busy = $false
             $tray.Visible = $true
             $timer.Start()
@@ -1022,7 +1072,7 @@ function Show-MainWindow {
     # 닫기(X)는 트레이로 숨기기. 완전히 끄는 것은 트레이 메뉴의 [종료].
     $form.Add_FormClosing({
             param($sender, $e)
-            if (-not $ui.Exiting -and $e.CloseReason -eq [Windows.Forms.CloseReason]::UserClosing) {
+            if (-not $ui.Exiting -and $tray.Visible -and $e.CloseReason -eq [Windows.Forms.CloseReason]::UserClosing) {
                 $e.Cancel = $true
                 $form.Hide()
                 if (-not $ui.TrayHintShown) {
@@ -1042,7 +1092,10 @@ function Show-MainWindow {
         [Windows.Forms.Application]::Run($form)
     } finally {
         Lock-Vault
+        $script:DialogOwner = $null
         $tray.Dispose()
+        $menu.Dispose()
+        $menuBoldFont.Dispose()
         $timer.Dispose()
         $showTimer.Dispose()
         $form.Dispose()
@@ -1073,6 +1126,14 @@ try {
                 if (-not $a) { throw "'$n' 계정이 없습니다. 등록된 계정: $((@($accounts | ForEach-Object { $_.Name })) -join ', ')" }
                 $targets += $a
             }
+        }
+        # 실제로 켤 계정이 있을 때만 Windows Hello로 확인한다. 이미 켜진 계정은 창만 앞으로 가져온다.
+        $running = (Get-Status $accounts).Running
+        $pending = $(if ($All) { @($accounts | Where-Object { -not $running.ContainsKey($_.Name) }) } else { @($targets | Where-Object { -not $running.ContainsKey($_.Name) }) })
+        if ($pending.Count -eq 0) {
+            if ($All) { Write-Info '모든 계정이 이미 실행 중입니다.' }
+            else { foreach ($t in $targets) { [void](Start-Account $accounts $t) } }
+            return
         }
         Unlock-Vault ([IntPtr]::Zero)
         try {
