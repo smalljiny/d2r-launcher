@@ -363,9 +363,12 @@ public static class D2RNative
     const uint SWP_NOSIZE = 0x0001;
     const uint SWP_NOZORDER = 0x0004;
     const uint SWP_NOACTIVATE = 0x0010;
+    const uint SWP_ASYNCWINDOWPOS = 0x4000;   // 게임이 로딩 중이거나 응답이 없어도 런처가 함께 멈추지 않게
     const uint MONITOR_DEFAULTTONULL = 0;
     const uint MONITOR_DEFAULTTOPRIMARY = 1;
     const int CascadeStep = 40;   // 왼쪽 위로 모을 때 창마다 어긋나게 놓는 간격 (제목 표시줄이 모두 보이도록)
+    const int PositionTolerance = 2;   // 배율 반올림 등으로 생기는 이 정도 차이는 같은 위치로 본다
+    static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = new IntPtr(-3);
     static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
 
     [DllImport("user32.dll")]
@@ -392,7 +395,13 @@ public static class D2RNative
     {
         try
         {
-            return SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            // V2는 Windows 10 1703부터. 1607은 V2를 모르면 NULL을 돌려주므로 V1으로 다시 시도한다.
+            IntPtr previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if (previous == IntPtr.Zero)
+            {
+                previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+            }
+            return previous;
         }
         catch (EntryPointNotFoundException)
         {
@@ -468,12 +477,13 @@ public static class D2RNative
 
     /// <summary>
     /// 메인 창을 (x, y)로 옮긴다. 크기는 그대로 둔다. originOnly이면 (x, y)는 무시하고 메인 모니터 왼쪽 위로 모은다.
-    /// (x, y)에 모니터가 없으면(모니터를 떼었을 때 등) 메인 모니터 왼쪽 위의 slot번째 자리로 옮기고 note에 적는다.
-    /// 반환: 0 = 창이 아직 없음, 1 = 이미 그 위치, 2 = 옮김, -1 = 옮기지 않음(note에 사유).
+    /// (x, y)에 모니터가 없으면(모니터를 떼었을 때 등) 메인 모니터 왼쪽 위의 slot번째 자리로 옮기고 fallback을 켜고 note에 적는다.
+    /// 반환: 0 = 창이 아직 없음, 1 = 이미 그 위치, 2 = 옮기라고 요청함(비동기라 다음 호출로 확인), -1 = 옮기지 않음(note에 사유).
     /// </summary>
-    public static int PlaceMainWindow(int pid, int x, int y, bool originOnly, int slot, out string note)
+    public static int PlaceMainWindow(int pid, int x, int y, bool originOnly, int slot, out string note, out bool fallback)
     {
         note = null;
+        fallback = false;
         IntPtr window = MainWindow(pid);
         if (window == IntPtr.Zero)
         {
@@ -505,14 +515,15 @@ public static class D2RNative
                 if (MonitorFromPoint(probe, MONITOR_DEFAULTTONULL) == IntPtr.Zero)
                 {
                     note = "기억한 위치(" + x + ", " + y + ")에 모니터가 없어 메인 모니터 왼쪽 위로 옮깁니다.";
+                    fallback = true;
                     OriginSlot(slot, out x, out y);
                 }
             }
-            if (rect.Left == x && rect.Top == y)
+            if (Math.Abs(rect.Left - x) <= PositionTolerance && Math.Abs(rect.Top - y) <= PositionTolerance)
             {
                 return 1;
             }
-            if (!SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+            if (!SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS))
             {
                 note = "SetWindowPos 실패 (Win32 오류 " + Marshal.GetLastWin32Error() + ")";
                 return -1;

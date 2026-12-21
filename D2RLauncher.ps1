@@ -53,6 +53,8 @@ $TokenEntropy = [byte[]](0xC8, 0x76, 0xF4, 0xAE, 0x4C, 0x95, 0x2E, 0xFE, 0xF2, 0
 $LaunchTimeoutSec = 90     # 창이 뜨고 핸들이 닫힐 때까지 기다리는 최대 시간
 $LockTimeoutSec = 180      # 다른 계정 실행이 끝나기를 기다리는 최대 시간
 $WindowSettleMs = 2000     # 실행 직후 옮긴 게임 창이 이만큼 그 자리에 머물면 위치 지정을 끝낸다
+$WindowPlaceSec = 10       # 창이 보인 뒤 위치 지정에 쓰는 최대 시간
+$WindowMaxMoves = 5        # 그동안 창을 옮기는 최대 횟수 (게임이 계속 되돌리면 그만둔다)
 
 $script:GuiMode = $false
 $script:Launching = $null
@@ -561,7 +563,9 @@ function Start-Account($Accounts, $Account) {
         $position = Get-WindowPosition $Account
         $posDone = -not $position
         $posSince = $null   # 창이 기억한 위치에 자리 잡은 시각. 게임이 창을 다시 옮기면 처음부터 센다.
-        $posNoted = $false
+        $posStart = $null   # 창이 처음 보인 시각
+        $posMoves = 0
+        $lastNote = $null
         $slot = [Math]::Max(0, $Accounts.IndexOf($Account))   # 기억한 위치에 모니터가 없을 때 왼쪽 위에서 어긋나게 놓을 자리
         $deadline = [DateTime]::UtcNow.AddSeconds($LaunchTimeoutSec)
         while (-not ($guardDone -and $titleDone -and $posDone)) {
@@ -575,16 +579,24 @@ function Start-Account($Accounts, $Account) {
             if (-not $titleDone) { $titleDone = [D2RNative]::SetMainWindowTitle($process.Id, $title) }
             if (-not $posDone) {
                 # 게임이 창을 띄운 직후 스스로 위치를 다시 잡을 수 있어, 옮긴 뒤 잠시 그 자리에 머무는지 확인한다.
-                $note = $null
-                $r = [D2RNative]::PlaceMainWindow($process.Id, $position.X, $position.Y, $false, $slot, [ref]$note)
-                if ($note -and -not $posNoted) { $posNoted = $true; Write-Info "$name : $note" }
+                # 게임이나 Windows가 위치를 고정하면(전체 화면 등) 끝없이 옮기게 되므로 횟수와 시간을 제한한다.
+                $note = $null; $fallback = $false
+                $r = [D2RNative]::PlaceMainWindow($process.Id, $position.X, $position.Y, $false, $slot, [ref]$note, [ref]$fallback)
+                if ($note -and $note -ne $lastNote) { $lastNote = $note; Write-Info "$name : $note" }
+                if ($r -ne 0 -and -not $posStart) { $posStart = [DateTime]::UtcNow }
                 if ($r -eq 1) {
                     if (-not $posSince) { $posSince = [DateTime]::UtcNow }
                     elseif (([DateTime]::UtcNow - $posSince).TotalMilliseconds -ge $WindowSettleMs) { $posDone = $true }
                 } elseif ($r -eq 2) {
                     $posSince = $null
+                    $posMoves++
                 } elseif ($r -lt 0) {
                     $posDone = $true   # 사유는 위에서 알렸다.
+                }
+                if (-not $posDone -and $posStart -and
+                    ($posMoves -gt $WindowMaxMoves -or ([DateTime]::UtcNow - $posStart).TotalSeconds -ge $WindowPlaceSec)) {
+                    $posDone = $true
+                    Write-Info "$name : 게임이 창 위치를 바꾸거나 이동을 받아들이지 않아 위치 지정을 그만둡니다. (전체 화면이면 창 모드에서 쓰세요)"
                 }
             }
             if ([DateTime]::UtcNow -gt $deadline) {
@@ -625,23 +637,27 @@ function Stop-Account($Accounts, $Account) {
 function Save-WindowPositions {
     $accounts = Get-Accounts
     $running = (Get-Status $accounts).Running
-    $saved = @(); $skipped = @()
+    if ($running.Count -eq 0) { Write-Info '실행 중인 게임이 없습니다.'; return }
+    $saved = @(); $minMax = @(); $noWindow = @()
     foreach ($a in $accounts) {
         if (-not $running.ContainsKey($a.Name)) { continue }
         $x = 0; $y = 0
-        if ([D2RNative]::MainWindowPosition($running[$a.Name], [ref]$x, [ref]$y) -eq 1) {
+        $r = [D2RNative]::MainWindowPosition($running[$a.Name], [ref]$x, [ref]$y)
+        if ($r -eq 1) {
             $a.WindowX = [string]$x
             $a.WindowY = [string]$y
             $saved += "$($a.Name) ($x, $y)"
+        } elseif ($r -lt 0) {
+            $minMax += $a.Name
         } else {
-            $skipped += $a.Name
+            $noWindow += $a.Name   # 방금 종료되었거나 창이 아직 없다.
         }
     }
     if ($saved.Count -gt 0) { Save-Accounts $accounts }
-    if ($running.Count -eq 0) { Write-Info '실행 중인 게임이 없습니다.'; return }
-    $msg = $(if ($saved.Count -gt 0) { "창 위치를 기억했습니다: $($saved -join ', ')" } else { '기억한 창 위치가 없습니다.' })
-    if ($skipped.Count -gt 0) { $msg += " / 최소화·최대화되어 건너뜀: $($skipped -join ', ')" }
-    Write-Info $msg
+    $parts = @($(if ($saved.Count -gt 0) { "창 위치를 기억했습니다: $($saved -join ', ')" } else { '기억한 창 위치가 없습니다.' }))
+    if ($minMax.Count -gt 0) { $parts += "최소화·최대화되어 건너뜀: $($minMax -join ', ')" }
+    if ($noWindow.Count -gt 0) { $parts += "창을 찾지 못해 건너뜀: $($noWindow -join ', ')" }
+    Write-Info ($parts -join ' / ')
 }
 
 # 실행 중인 창들을 기억한 위치로 옮긴다. 그 위치에 모니터가 없으면 메인 모니터 왼쪽 위로 옮긴다.
@@ -649,19 +665,23 @@ function Restore-WindowPositions {
     $accounts = Get-Accounts
     $running = (Get-Status $accounts).Running
     if ($running.Count -eq 0) { Write-Info '실행 중인 게임이 없습니다.'; return }
-    $moved = @(); $missing = @(); $failed = @()
+    $moved = @(); $fallbacks = @(); $missing = @(); $failed = @()
     for ($i = 0; $i -lt $accounts.Count; $i++) {
         $a = $accounts[$i]
         if (-not $running.ContainsKey($a.Name)) { continue }
         $position = Get-WindowPosition $a
         if (-not $position) { $missing += $a.Name; continue }
-        $note = $null
-        $r = [D2RNative]::PlaceMainWindow($running[$a.Name], $position.X, $position.Y, $false, $i, [ref]$note)
+        $note = $null; $fallback = $false
+        $r = [D2RNative]::PlaceMainWindow($running[$a.Name], $position.X, $position.Y, $false, $i, [ref]$note, [ref]$fallback)
         if ($note) { Write-Log "$($a.Name) : $note" }
-        if ($r -gt 0) { $moved += $a.Name } else { $failed += "$($a.Name)$(if ($note) { " - $note" })" }
+        if ($r -eq 0) { $note = '창을 찾지 못함' }
+        if ($r -gt 0 -and $fallback) { $fallbacks += $a.Name }
+        elseif ($r -gt 0) { $moved += $a.Name }
+        else { $failed += "$($a.Name) - $note" }
     }
     $parts = @()
     if ($moved.Count -gt 0) { $parts += "기억한 위치로 옮겼습니다: $($moved -join ', ')" }
+    if ($fallbacks.Count -gt 0) { $parts += "기억한 위치에 모니터가 없어 메인 모니터 왼쪽 위로 옮김: $($fallbacks -join ', ')" }
     if ($missing.Count -gt 0) { $parts += "기억한 위치 없음: $($missing -join ', ')" }
     if ($failed.Count -gt 0) { $parts += "옮기지 못함: $($failed -join ', ')" }
     Write-Info ($parts -join ' / ')
@@ -680,9 +700,10 @@ function Clear-WindowPositions {
     $moved = 0; $failed = @()
     foreach ($a in $accounts) {
         if (-not $running.ContainsKey($a.Name)) { continue }
-        $note = $null
-        $r = [D2RNative]::PlaceMainWindow($running[$a.Name], 0, 0, $true, $moved + $failed.Count, [ref]$note)
-        if ($r -gt 0) { $moved++ } else { $failed += "$($a.Name)$(if ($note) { " - $note" })" }
+        $note = $null; $fallback = $false
+        $r = [D2RNative]::PlaceMainWindow($running[$a.Name], 0, 0, $true, $moved, [ref]$note, [ref]$fallback)   # 옮긴 창만 세어 빈자리 없이 모은다
+        if ($r -eq 0) { $note = '창을 찾지 못함' }
+        if ($r -gt 0) { $moved++ } else { $failed += "$($a.Name) - $note" }
     }
     $msg = '창 위치 기억을 지웠습니다.'
     if ($moved -gt 0) { $msg += " 창 $moved개를 왼쪽 위로 모았습니다." }
@@ -1150,7 +1171,15 @@ function Show-MainWindow {
     $btnSavePos.Add_Click({ & $invokeSafe { Save-WindowPositions; $ui.Accounts = Get-Accounts } })
     $btnRestorePos.Add_Click({ & $invokeSafe { Restore-WindowPositions } })
     $btnClearPos.Add_Click({
-            $answer = Show-Message '기억한 창 위치를 모두 지우고, 실행 중인 게임 창을 메인 모니터 왼쪽 위로 모을까요?' 'YesNo' 'Question'
+            if ($ui.Busy) { return }
+            $ui.Busy = $true   # 확인 창이 떠 있는 동안 트레이 메뉴의 실행·종료를 막는다
+            & $refreshStatus
+            try {
+                $answer = Show-Message '기억한 창 위치를 모두 지우고, 실행 중인 게임 창을 메인 모니터 왼쪽 위로 모을까요?' 'YesNo' 'Question'
+            } finally {
+                $ui.Busy = $false
+                & $refreshStatus
+            }
             if ($answer -eq 'Yes') { & $invokeSafe { Clear-WindowPositions; $ui.Accounts = Get-Accounts } }
         })
     $btnSettings.Add_Click({
