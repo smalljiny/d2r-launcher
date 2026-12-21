@@ -82,9 +82,11 @@ function Write-Info([string]$Message) {
     if ($script:StatusSink) { & $script:StatusSink $Message } else { Write-Host $Message }
 }
 
-# 메인 창이 보이면 그 창을 소유자로 해서 모달로 띄운다 (트레이에 숨어 있으면 소유자 없이).
+# 소유자 창의 모달로 띄운다. 계정 설정처럼 앞에 열린 창이 있으면 그 창을, 없으면 메인 창을
+# 소유자로 쓰고, 메인 창이 트레이에 숨어 있으면 소유자 없이 띄운다.
 function Show-Message([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Information') {
-    $owner = $script:DialogOwner
+    $owner = [Windows.Forms.Form]::ActiveForm
+    if (-not $owner) { $owner = $script:DialogOwner }
     if ($owner -and -not $owner.IsDisposed -and $owner.Visible) {
         return [Windows.Forms.MessageBox]::Show($owner, $Text, 'D2R 런처', $Buttons, $Icon)
     }
@@ -1011,6 +1013,7 @@ function Show-MainWindow {
                 [void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
             }
             $quit = New-Object Windows.Forms.ToolStripMenuItem('종료')
+            $quit.Enabled = -not $ui.Busy   # 계정 실행·계정 설정 중에는 끌 수 없다
             $quit.Add_Click({ & $exitApp })
             [void]$menu.Items.Add($quit)
             $e.Cancel = $false
