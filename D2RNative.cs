@@ -1,11 +1,12 @@
 ﻿// D2R 런처가 쓰는 Windows API 호출 모음.
 // PowerShell 5.1의 Add-Type(.NET Framework csc, C# 5)로 컴파일되므로 최신 C# 문법은 쓰지 않는다.
 //
-// 하는 일은 세 가지뿐이다.
+// 하는 일은 네 가지뿐이다.
 //   1. D2R 프로세스가 가진 "DiabloII Check For Other Instances" 이벤트 핸들을 닫아
 //      다음 클라이언트가 뜰 수 있게 한다 (handle.exe와 같은 방식, 같은 사용자라 관리자 권한 불필요).
 //   2. D2R 메인 창의 제목을 읽고 바꾼다.
-//   3. 창을 앞으로 가져오거나 닫기(WM_CLOSE)를 요청한다. (런처 자신의 창 포함)
+//   3. D2R 메인 창의 위치를 읽고 옮긴다. (크기는 바꾸지 않는다)
+//   4. 창을 앞으로 가져오거나 닫기(WM_CLOSE)를 요청한다. (런처 자신의 창 포함)
 // 네트워크, 파일, 레지스트리 접근은 없다.
 
 using System;
@@ -333,5 +334,194 @@ public static class D2RNative
     {
         IntPtr window = MainWindow(pid);
         return window != IntPtr.Zero && PostMessageW(window, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    // ---------------------------------------------------------------- 창 위치
+    // 좌표는 모두 실제 화면 픽셀이고, 메인 모니터의 왼쪽 위가 (0, 0)이다.
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct POINT
+    {
+        public int X, Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MONITORINFO
+    {
+        public int Size;
+        public RECT Monitor;
+        public RECT Work;
+        public uint Flags;
+    }
+
+    const uint SWP_NOSIZE = 0x0001;
+    const uint SWP_NOZORDER = 0x0004;
+    const uint SWP_NOACTIVATE = 0x0010;
+    const uint MONITOR_DEFAULTTONULL = 0;
+    const uint MONITOR_DEFAULTTOPRIMARY = 1;
+    const int CascadeStep = 40;   // 왼쪽 위로 모을 때 창마다 어긋나게 놓는 간격 (제목 표시줄이 모두 보이도록)
+    static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+    [DllImport("user32.dll")]
+    static extern bool GetWindowRect(IntPtr window, out RECT rect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+
+    [DllImport("user32.dll")]
+    static extern bool IsZoomed(IntPtr window);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+
+    [DllImport("user32.dll")]
+    static extern bool GetMonitorInfoW(IntPtr monitor, ref MONITORINFO info);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+    // PowerShell은 화면 배율(DPI)을 모르는 프로세스라, 그대로 두면 다른 프로세스 창의 좌표가 배율만큼 어긋난다.
+    // 창 위치를 다루는 동안만 이 스레드를 모니터별 DPI 인식으로 바꿔 실제 화면 픽셀 좌표를 쓴다.
+    static IntPtr EnterPhysicalCoordinates()
+    {
+        try
+        {
+            return SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return IntPtr.Zero;   // Windows 10 1607 이전: 바꾸지 않는다.
+        }
+    }
+
+    static void LeavePhysicalCoordinates(IntPtr previous)
+    {
+        if (previous != IntPtr.Zero)
+        {
+            SetThreadDpiAwarenessContext(previous);
+        }
+    }
+
+    // 메인 모니터에서 작업 표시줄을 뺀 영역의 왼쪽 위에서, slot번째 창 자리.
+    static void OriginSlot(int slot, out int x, out int y)
+    {
+        POINT zero;
+        zero.X = 0;
+        zero.Y = 0;
+        MONITORINFO info = new MONITORINFO();
+        info.Size = Marshal.SizeOf(typeof(MONITORINFO));
+        if (GetMonitorInfoW(MonitorFromPoint(zero, MONITOR_DEFAULTTOPRIMARY), ref info))
+        {
+            x = info.Work.Left;
+            y = info.Work.Top;
+        }
+        else
+        {
+            x = 0;
+            y = 0;
+        }
+        int step = Math.Max(0, slot) * CascadeStep;
+        x += step;
+        y += step;
+    }
+
+    /// <summary>
+    /// 메인 창의 왼쪽 위 좌표.
+    /// 반환: 1 = 읽음, 0 = 창이 아직 없음, -1 = 최소화·최대화 상태라 의미 없는 위치.
+    /// </summary>
+    public static int MainWindowPosition(int pid, out int x, out int y)
+    {
+        x = 0;
+        y = 0;
+        IntPtr window = MainWindow(pid);
+        if (window == IntPtr.Zero)
+        {
+            return 0;
+        }
+        if (IsIconic(window) || IsZoomed(window))
+        {
+            return -1;
+        }
+        IntPtr previous = EnterPhysicalCoordinates();
+        try
+        {
+            RECT rect;
+            if (!GetWindowRect(window, out rect))
+            {
+                return 0;
+            }
+            x = rect.Left;
+            y = rect.Top;
+            return 1;
+        }
+        finally
+        {
+            LeavePhysicalCoordinates(previous);
+        }
+    }
+
+    /// <summary>
+    /// 메인 창을 (x, y)로 옮긴다. 크기는 그대로 둔다. originOnly이면 (x, y)는 무시하고 메인 모니터 왼쪽 위로 모은다.
+    /// (x, y)에 모니터가 없으면(모니터를 떼었을 때 등) 메인 모니터 왼쪽 위의 slot번째 자리로 옮기고 note에 적는다.
+    /// 반환: 0 = 창이 아직 없음, 1 = 이미 그 위치, 2 = 옮김, -1 = 옮기지 않음(note에 사유).
+    /// </summary>
+    public static int PlaceMainWindow(int pid, int x, int y, bool originOnly, int slot, out string note)
+    {
+        note = null;
+        IntPtr window = MainWindow(pid);
+        if (window == IntPtr.Zero)
+        {
+            return 0;
+        }
+        if (IsIconic(window) || IsZoomed(window))
+        {
+            note = "창이 최소화 또는 최대화되어 있습니다.";
+            return -1;
+        }
+        IntPtr previous = EnterPhysicalCoordinates();
+        try
+        {
+            RECT rect;
+            if (!GetWindowRect(window, out rect))
+            {
+                return 0;
+            }
+            if (originOnly)
+            {
+                OriginSlot(slot, out x, out y);
+            }
+            else
+            {
+                // 옮긴 뒤 제목 표시줄 가운데가 어느 모니터 위에 있어야 창을 잡아 끌 수 있다.
+                POINT probe;
+                probe.X = x + Math.Max(1, (rect.Right - rect.Left) / 2);
+                probe.Y = y + 15;
+                if (MonitorFromPoint(probe, MONITOR_DEFAULTTONULL) == IntPtr.Zero)
+                {
+                    note = "기억한 위치(" + x + ", " + y + ")에 모니터가 없어 메인 모니터 왼쪽 위로 옮깁니다.";
+                    OriginSlot(slot, out x, out y);
+                }
+            }
+            if (rect.Left == x && rect.Top == y)
+            {
+                return 1;
+            }
+            if (!SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+            {
+                note = "SetWindowPos 실패 (Win32 오류 " + Marshal.GetLastWin32Error() + ")";
+                return -1;
+            }
+            return 2;
+        }
+        finally
+        {
+            LeavePhysicalCoordinates(previous);
+        }
     }
 }

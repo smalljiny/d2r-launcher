@@ -52,6 +52,7 @@ $TokenEntropy = [byte[]](0xC8, 0x76, 0xF4, 0xAE, 0x4C, 0x95, 0x2E, 0xFE, 0xF2, 0
 
 $LaunchTimeoutSec = 90     # 창이 뜨고 핸들이 닫힐 때까지 기다리는 최대 시간
 $LockTimeoutSec = 180      # 다른 계정 실행이 끝나기를 기다리는 최대 시간
+$WindowSettleMs = 2000     # 실행 직후 옮긴 게임 창이 이만큼 그 자리에 머물면 위치 지정을 끝낸다
 
 $script:GuiMode = $false
 $script:Launching = $null
@@ -173,7 +174,18 @@ function New-Account {
         Region    = 'KR'
         GamePath  = ''
         ExtraArgs = ''
+        WindowX   = ''           # [위치 기억]으로 저장한 게임 창 위치(화면 픽셀). 비어 있으면 게임이 정한 위치 그대로.
+        WindowY   = ''
     }
+}
+
+# 계정에 기억한 창 위치. 없거나 잘못된 값이면 $null.
+function Get-WindowPosition($Account) {
+    $x = 0; $y = 0
+    if ([int]::TryParse($Account.WindowX, [ref]$x) -and [int]::TryParse($Account.WindowY, [ref]$y)) {
+        return [pscustomobject]@{ X = $x; Y = $y }
+    }
+    return $null
 }
 
 # 한글 입력기가 전각 모드일 때 들어오는 문자(１２３, ＡＢＣ, 전각 공백)를 반각으로 바꾸고,
@@ -546,8 +558,13 @@ function Start-Account($Accounts, $Account) {
         $title = Get-DefaultTitle $name
         $guardDone = $false
         $titleDone = $false
+        $position = Get-WindowPosition $Account
+        $posDone = -not $position
+        $posSince = $null   # 창이 기억한 위치에 자리 잡은 시각. 게임이 창을 다시 옮기면 처음부터 센다.
+        $posNoted = $false
+        $slot = [Math]::Max(0, $Accounts.IndexOf($Account))   # 기억한 위치에 모니터가 없을 때 왼쪽 위에서 어긋나게 놓을 자리
         $deadline = [DateTime]::UtcNow.AddSeconds($LaunchTimeoutSec)
-        while (-not ($guardDone -and $titleDone)) {
+        while (-not ($guardDone -and $titleDone -and $posDone)) {
             if ($process.HasExited) { throw "$name : 게임이 곧바로 종료되었습니다. (종료 코드 $($process.ExitCode))" }
             if (-not $guardDone) {
                 $err = $null
@@ -556,13 +573,27 @@ function Start-Account($Accounts, $Account) {
                 elseif ($r -lt 0) { $guardDone = $true; Write-Info "$name : 단일 실행 핸들 해제 실패 - 다른 계정을 더 켤 수 없을 수 있습니다. ($err)" }
             }
             if (-not $titleDone) { $titleDone = [D2RNative]::SetMainWindowTitle($process.Id, $title) }
+            if (-not $posDone) {
+                # 게임이 창을 띄운 직후 스스로 위치를 다시 잡을 수 있어, 옮긴 뒤 잠시 그 자리에 머무는지 확인한다.
+                $note = $null
+                $r = [D2RNative]::PlaceMainWindow($process.Id, $position.X, $position.Y, $false, $slot, [ref]$note)
+                if ($note -and -not $posNoted) { $posNoted = $true; Write-Info "$name : $note" }
+                if ($r -eq 1) {
+                    if (-not $posSince) { $posSince = [DateTime]::UtcNow }
+                    elseif (([DateTime]::UtcNow - $posSince).TotalMilliseconds -ge $WindowSettleMs) { $posDone = $true }
+                } elseif ($r -eq 2) {
+                    $posSince = $null
+                } elseif ($r -lt 0) {
+                    $posDone = $true   # 사유는 위에서 알렸다.
+                }
+            }
             if ([DateTime]::UtcNow -gt $deadline) {
-                Write-Info "$name : 시간 안에 창이 뜨지 않았습니다. (핸들 해제: $guardDone, 창 제목: $titleDone)"
+                Write-Info "$name : 시간 안에 창이 뜨지 않았습니다. (핸들 해제: $guardDone, 창 제목: $titleDone, 창 위치: $posDone)"
                 break
             }
             Wait-Step 300
         }
-        if ($guardDone -and $titleDone) { Write-Info "$name : 실행 완료" }
+        if ($guardDone -and $titleDone -and $posDone) { Write-Info "$name : 실행 완료" }
         return $true
     } finally {
         $script:Launching = $null
@@ -584,6 +615,79 @@ function Stop-Account($Accounts, $Account) {
     $gamePid = $status.Running[$Account.Name]
     if ([D2RNative]::RequestClose($gamePid)) { Write-Info "$($Account.Name) : 종료 요청을 보냈습니다." }
     else { Write-Info "$($Account.Name) : 창을 찾지 못해 종료 요청을 보내지 못했습니다." }
+}
+
+# ======================================================================== 창 위치
+# 실행 중인 게임 창 전체에 한 번에 적용한다. 위치는 계정별로 accounts.json에 저장하고,
+# 다음에 그 계정을 실행할 때 창이 뜨면 그 자리로 옮긴다. 계정 설정 창과 어긋나지 않도록 매번 저장된 목록을 다시 읽는다.
+
+# 실행 중인 창들의 위치를 기억한다. 꺼져 있는 계정의 기억은 그대로 둔다.
+function Save-WindowPositions {
+    $accounts = Get-Accounts
+    $running = (Get-Status $accounts).Running
+    $saved = @(); $skipped = @()
+    foreach ($a in $accounts) {
+        if (-not $running.ContainsKey($a.Name)) { continue }
+        $x = 0; $y = 0
+        if ([D2RNative]::MainWindowPosition($running[$a.Name], [ref]$x, [ref]$y) -eq 1) {
+            $a.WindowX = [string]$x
+            $a.WindowY = [string]$y
+            $saved += "$($a.Name) ($x, $y)"
+        } else {
+            $skipped += $a.Name
+        }
+    }
+    if ($saved.Count -gt 0) { Save-Accounts $accounts }
+    if ($running.Count -eq 0) { Write-Info '실행 중인 게임이 없습니다.'; return }
+    $msg = $(if ($saved.Count -gt 0) { "창 위치를 기억했습니다: $($saved -join ', ')" } else { '기억한 창 위치가 없습니다.' })
+    if ($skipped.Count -gt 0) { $msg += " / 최소화·최대화되어 건너뜀: $($skipped -join ', ')" }
+    Write-Info $msg
+}
+
+# 실행 중인 창들을 기억한 위치로 옮긴다. 그 위치에 모니터가 없으면 메인 모니터 왼쪽 위로 옮긴다.
+function Restore-WindowPositions {
+    $accounts = Get-Accounts
+    $running = (Get-Status $accounts).Running
+    if ($running.Count -eq 0) { Write-Info '실행 중인 게임이 없습니다.'; return }
+    $moved = @(); $missing = @(); $failed = @()
+    for ($i = 0; $i -lt $accounts.Count; $i++) {
+        $a = $accounts[$i]
+        if (-not $running.ContainsKey($a.Name)) { continue }
+        $position = Get-WindowPosition $a
+        if (-not $position) { $missing += $a.Name; continue }
+        $note = $null
+        $r = [D2RNative]::PlaceMainWindow($running[$a.Name], $position.X, $position.Y, $false, $i, [ref]$note)
+        if ($note) { Write-Log "$($a.Name) : $note" }
+        if ($r -gt 0) { $moved += $a.Name } else { $failed += "$($a.Name)$(if ($note) { " - $note" })" }
+    }
+    $parts = @()
+    if ($moved.Count -gt 0) { $parts += "기억한 위치로 옮겼습니다: $($moved -join ', ')" }
+    if ($missing.Count -gt 0) { $parts += "기억한 위치 없음: $($missing -join ', ')" }
+    if ($failed.Count -gt 0) { $parts += "옮기지 못함: $($failed -join ', ')" }
+    Write-Info ($parts -join ' / ')
+}
+
+# 기억을 모두 지우고, 실행 중인 창들을 메인 모니터 왼쪽 위에 조금씩 어긋나게 모은다.
+# 모니터를 떼어 화면 밖으로 나간 창을 되찾는 데 쓴다.
+function Clear-WindowPositions {
+    $accounts = Get-Accounts
+    $changed = $false
+    foreach ($a in $accounts) {
+        if ($a.WindowX -or $a.WindowY) { $a.WindowX = ''; $a.WindowY = ''; $changed = $true }
+    }
+    if ($changed) { Save-Accounts $accounts }
+    $running = (Get-Status $accounts).Running
+    $moved = 0; $failed = @()
+    foreach ($a in $accounts) {
+        if (-not $running.ContainsKey($a.Name)) { continue }
+        $note = $null
+        $r = [D2RNative]::PlaceMainWindow($running[$a.Name], 0, 0, $true, $moved + $failed.Count, [ref]$note)
+        if ($r -gt 0) { $moved++ } else { $failed += "$($a.Name)$(if ($note) { " - $note" })" }
+    }
+    $msg = '창 위치 기억을 지웠습니다.'
+    if ($moved -gt 0) { $msg += " 창 $moved개를 왼쪽 위로 모았습니다." }
+    if ($failed.Count -gt 0) { $msg += " 옮기지 못함: $($failed -join ', ')" }
+    Write-Info $msg
 }
 
 # ======================================================================== GUI: 계정 설정
@@ -855,8 +959,23 @@ function Show-MainWindow {
     $buttons.Controls.AddRange(@($btnAll, $btnSettings))
     $root.Controls.Add($buttons, 0, 1)
 
+    # 그 아래 줄: 실행 중인 게임 창 전체의 위치
+    $windowButtons = New-Object Windows.Forms.FlowLayoutPanel
+    $windowButtons.AutoSize = $true
+    $windowButtons.Anchor = 'Right'
+    $windowButtons.Margin = New-Object Windows.Forms.Padding(0, 4, 0, 0)
+    $btnSavePos = New-Object Windows.Forms.Button -Property @{ Text = '위치 기억'; AutoSize = $true; Height = 34 }
+    $btnRestorePos = New-Object Windows.Forms.Button -Property @{ Text = '기억한 위치로'; AutoSize = $true; Height = 34 }
+    $btnClearPos = New-Object Windows.Forms.Button -Property @{ Text = '기억 지우기'; AutoSize = $true; Height = 34 }
+    $windowButtons.Controls.AddRange(@($btnSavePos, $btnRestorePos, $btnClearPos))
+    $root.Controls.Add($windowButtons, 0, 2)
+    $tips = New-Object Windows.Forms.ToolTip
+    $tips.SetToolTip($btnSavePos, '실행 중인 게임 창들의 지금 위치를 기억합니다. 다음에 실행하면 그 자리에 띄웁니다.')
+    $tips.SetToolTip($btnRestorePos, '실행 중인 게임 창들을 기억한 위치로 옮깁니다.')
+    $tips.SetToolTip($btnClearPos, '기억한 위치를 모두 지우고, 실행 중인 게임 창들을 메인 모니터 왼쪽 위로 모읍니다. 화면 밖으로 나간 창을 찾을 때 쓰세요.')
+
     $lblMessage = New-Object Windows.Forms.Label -Property @{ AutoSize = $true; ForeColor = [Drawing.Color]::DimGray; MaximumSize = (New-Object Drawing.Size(520, 0)); Margin = (New-Object Windows.Forms.Padding(3, 10, 3, 0)) }
-    $root.Controls.Add($lblMessage, 0, 2)
+    $root.Controls.Add($lblMessage, 0, 3)
     $script:StatusSink = { param($m) $lblMessage.Text = $m; [Windows.Forms.Application]::DoEvents() }.GetNewClosure()
 
     $ui = @{ Accounts = $null; Rows = @{}; Busy = $true; Refreshing = $false; Unknown = $null; Exiting = $false; TrayHintShown = $false }
@@ -974,6 +1093,9 @@ function Show-MainWindow {
             }
             $btnAll.Enabled = -not $ui.Busy -and $ui.Accounts.Count -gt 0
             $btnSettings.Enabled = -not $ui.Busy
+            $btnSavePos.Enabled = -not $ui.Busy -and $status.Running.Count -gt 0
+            $btnRestorePos.Enabled = -not $ui.Busy -and $status.Running.Count -gt 0
+            $btnClearPos.Enabled = -not $ui.Busy
             $tray.Text = "D2R 런처 - 실행 중 $($status.Running.Count)/$($ui.Accounts.Count)"
             if ($status.Unknown -ne $ui.Unknown) {
                 $ui.Unknown = $status.Unknown
@@ -1024,6 +1146,13 @@ function Show-MainWindow {
         })
 
     $btnAll.Add_Click({ & $invokeSafe { Start-OfflineAccounts $ui.Accounts } })
+    # 기억한 위치는 다음 실행에 쓰이므로, 바꾼 뒤에는 저장된 목록을 다시 읽어 둔다.
+    $btnSavePos.Add_Click({ & $invokeSafe { Save-WindowPositions; $ui.Accounts = Get-Accounts } })
+    $btnRestorePos.Add_Click({ & $invokeSafe { Restore-WindowPositions } })
+    $btnClearPos.Add_Click({
+            $answer = Show-Message '기억한 창 위치를 모두 지우고, 실행 중인 게임 창을 메인 모니터 왼쪽 위로 모을까요?' 'YesNo' 'Question'
+            if ($answer -eq 'Yes') { & $invokeSafe { Clear-WindowPositions; $ui.Accounts = Get-Accounts } }
+        })
     $btnSettings.Add_Click({
             if ($ui.Busy) { return }
             $ui.Busy = $true   # 설정 창이 열려 있는 동안 트레이 메뉴의 실행·종료도 막는다
@@ -1099,6 +1228,7 @@ function Show-MainWindow {
         $tray.Dispose()
         $menu.Dispose()
         $menuBoldFont.Dispose()
+        $tips.Dispose()
         $timer.Dispose()
         $showTimer.Dispose()
         $form.Dispose()
