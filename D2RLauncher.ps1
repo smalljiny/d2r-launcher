@@ -8,24 +8,24 @@
       - 단일 실행 핸들 해제로 여러 클라이언트 동시 실행
       - 게임 창 제목을 "D2R - <계정 이름>"으로 바꿔 구분
       - 이미 켜진 계정은 건너뛰고, 꺼진 계정만 다시 실행
+      - 창을 닫으면 트레이로 숨어 계속 실행
 
     계정 정보: %LOCALAPPDATA%\D2RLauncher\accounts.json
-    비밀번호와 토큰은 Windows DPAPI(현재 사용자)로 암호화해 저장한다.
+    비밀번호와 토큰은 Windows Hello(PIN/지문)로 잠긴 마스터 키로 암호화해 저장한다 (D2RHello.cs).
+    런처를 열 때 한 번 Windows Hello로 확인하고, 런처가 실행 중인 동안은 다시 묻지 않는다.
     이 스크립트는 게임 실행 외의 네트워크 통신을 하지 않는다.
 
 .EXAMPLE
     .\D2RLauncher.ps1                       # GUI
-    .\D2RLauncher.ps1 -Launch 소서          # 한 계정 실행 (켜져 있으면 창을 앞으로)
+    .\D2RLauncher.ps1 -Launch 소서          # 한 계정 실행 (Windows Hello 확인 후, 켜져 있으면 창을 앞으로)
     .\D2RLauncher.ps1 -All                  # 꺼진 계정 모두 실행
     .\D2RLauncher.ps1 -List                 # 상태 보기
-    .\D2RLauncher.ps1 -CreateShortcuts      # 바탕화면 바로가기 만들기
 #>
 [CmdletBinding()]
 param(
     [string[]]$Launch,
     [switch]$All,
-    [switch]$List,
-    [switch]$CreateShortcuts
+    [switch]$List
 )
 
 Set-StrictMode -Version 2
@@ -37,6 +37,8 @@ $DataDir = Join-Path $env:LOCALAPPDATA 'D2RLauncher'
 $StorePath = Join-Path $DataDir 'accounts.json'
 $RunningPath = Join-Path $DataDir 'running.json'
 $LogPath = Join-Path $DataDir 'launcher.log'
+$VaultPath = Join-Path $DataDir 'vault.json'                  # Hello 키로 감싼 마스터 키
+$LegacyBackupPath = Join-Path $DataDir 'accounts.dpapi-backup.json'
 
 $TokenLoginUrl = 'https://us.battle.net/login/en/?externalChallenge=login&app=OSI'
 $Regions = [ordered]@{ KR = 'kr.actual.battle.net'; NA = 'us.actual.battle.net'; EU = 'eu.actual.battle.net' }
@@ -54,6 +56,7 @@ $LockTimeoutSec = 180      # 다른 계정 실행이 끝나기를 기다리는 �
 $script:GuiMode = $false
 $script:Launching = $null
 $script:StatusSink = $null
+$script:MasterKey = $null   # Windows Hello로 푼 마스터 키. 런처가 실행 중인 동안만 메모리에 있다.
 
 if (-not [Environment]::Is64BitProcess) {
     throw '64비트 PowerShell에서 실행해야 합니다.'
@@ -61,7 +64,7 @@ if (-not [Environment]::Is64BitProcess) {
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.Security
 if (-not ('D2RNative' -as [type])) {
-    Add-Type -Path (Join-Path $ScriptDir 'D2RNative.cs')
+    Add-Type -Path (Join-Path $ScriptDir 'D2RNative.cs'), (Join-Path $ScriptDir 'D2RHello.cs')
 }
 
 # ======================================================================== 공통
@@ -115,13 +118,24 @@ function Split-ExtraArguments([string]$Text) {
 
 # ======================================================================== 계정 저장소
 
+# 토큰과 비밀번호는 Windows Hello로 푼 마스터 키로 암호화한다 ("hello:v1:..." 형식).
 function Protect-Secret([string]$Plain) {
     if (-not $Plain) { return '' }
-    return (ConvertTo-SecureString -String $Plain -AsPlainText -Force | ConvertFrom-SecureString)
+    if (-not $script:MasterKey) { throw '계정 정보 잠금이 해제되지 않았습니다.' }
+    return [D2RHello]::Seal($script:MasterKey, $Plain)
 }
 
 function Unprotect-Secret([string]$Encrypted) {
     if (-not $Encrypted) { return '' }
+    if ([D2RHello]::IsSealed($Encrypted)) {
+        if (-not $script:MasterKey) { throw '계정 정보 잠금이 해제되지 않았습니다.' }
+        return [D2RHello]::Open($script:MasterKey, $Encrypted)
+    }
+    return Unprotect-LegacySecret $Encrypted
+}
+
+# 이전 버전이 DPAPI(ConvertFrom-SecureString)로 저장한 값. 잠금 해제 후 Hello 방식으로 옮긴다.
+function Unprotect-LegacySecret([string]$Encrypted) {
     $secure = ConvertTo-SecureString -String $Encrypted
     return (New-Object System.Management.Automation.PSCredential 'x', $secure).GetNetworkCredential().Password
 }
@@ -220,6 +234,144 @@ function Get-GameInstalls {
             Select-Object -ExpandProperty FullName
     }
     return @($found | Sort-Object)
+}
+
+# ======================================================================== Windows Hello 잠금
+
+# 예외 사슬에서 D2RHelloException을 찾는다 (.NET 메서드 예외는 PowerShell이 한 번 감싼다).
+function Get-HelloError($ErrorRecord) {
+    $e = $ErrorRecord.Exception
+    while ($e) {
+        if ($e -is [D2RHelloException]) { return $e }
+        $e = $e.InnerException
+    }
+    return $null
+}
+
+function Read-Vault {
+    if (-not (Test-Path $VaultPath)) { return $null }
+    try { $v = Get-Content -Raw -Encoding UTF8 -Path $VaultPath | ConvertFrom-Json } catch { return $null }
+    if ($v -and $v.PSObject.Properties['WrappedKey'] -and $v.WrappedKey) { return $v }
+    return $null
+}
+
+function Save-Vault([byte[]]$Wrapped) {
+    if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir | Out-Null }
+    $json = ConvertTo-Json -InputObject ([ordered]@{ Version = 1; Created = (Get-Date).ToString('s'); WrappedKey = [Convert]::ToBase64String($Wrapped) })
+    Set-Content -Path $VaultPath -Encoding UTF8 -Value $json
+}
+
+function Test-SealedSecrets {
+    return @(Get-Accounts | Where-Object { [D2RHello]::IsSealed($_.Secret) }).Count -gt 0
+}
+
+# Hello 키를 잃었을 때: 풀 수 없게 된 토큰/비밀번호만 지우고 나머지 설정은 남긴다.
+function Reset-SealedSecrets {
+    $accounts = Get-Accounts
+    foreach ($a in $accounts) { if ([D2RHello]::IsSealed($a.Secret)) { $a.Secret = '' } }
+    Save-Accounts $accounts
+    if (Test-Path $VaultPath) { Remove-Item -LiteralPath $VaultPath }
+    Write-Log 'Hello 키를 찾을 수 없어 저장된 토큰/비밀번호를 초기화함'
+}
+
+function New-Vault([IntPtr]$Owner) {
+    $answer = [Windows.Forms.MessageBox]::Show(
+        "계정 정보를 Windows Hello로 보호하는 키를 만듭니다.`n`n" +
+        "이어서 뜨는 'Windows 보안' 창에서 PIN 또는 지문으로 확인하세요.`n" +
+        "키는 처음 한 번만 만들고, 이후에는 런처를 열 때 한 번씩 확인합니다.",
+        'D2R 런처', 'OKCancel', 'Information')
+    if ($answer -ne 'OK') { throw (New-Object OperationCanceledException) }
+    try {
+        [D2RHello]::CreateKey($Owner, 'D2R 런처: 계정 정보를 보호할 키를 만듭니다.')
+    } catch {
+        $he = Get-HelloError $_
+        if ($he -and $he.Cancelled) { throw (New-Object OperationCanceledException) }
+        throw
+    }
+    $master = [D2RHello]::NewMasterKey()
+    Save-Vault ([D2RHello]::Wrap($master))
+    Write-Log 'Windows Hello 키와 마스터 키를 새로 만듦'
+    return , $master
+}
+
+# 이전 버전의 DPAPI 값을 Hello 방식으로 옮긴다. 원래 파일은 백업으로 남겨 둔다.
+function Convert-LegacySecrets {
+    $accounts = Get-Accounts
+    $legacy = @($accounts | Where-Object { $_.Secret -and -not [D2RHello]::IsSealed($_.Secret) })
+    if ($legacy.Count -eq 0) { return }
+    if (-not (Test-Path $LegacyBackupPath)) { Copy-Item -LiteralPath $StorePath -Destination $LegacyBackupPath }
+    $moved = 0
+    foreach ($a in $legacy) {
+        try {
+            $plain = Unprotect-LegacySecret $a.Secret
+            $a.Secret = [D2RHello]::Seal($script:MasterKey, $plain)
+            $plain = $null
+            $moved++
+        } catch {
+            Write-Log "$($a.Name) : 이전 방식의 토큰/비밀번호를 옮기지 못함 - $($_.Exception.Message)"
+        }
+    }
+    Save-Accounts $accounts
+    Write-Info "계정 $moved 개의 토큰/비밀번호를 Windows Hello 보호로 옮겼습니다."
+}
+
+# 런처를 열 때 한 번 호출한다. Windows Hello 확인으로 마스터 키를 풀어 메모리에 둔다.
+# 사용자가 취소하면 OperationCanceledException을 던진다.
+function Unlock-Vault([IntPtr]$Owner) {
+    if ($script:MasterKey) { return }
+    $reason = [D2RHello]::UnavailableReason()
+    if ($reason) { throw "Windows Hello를 사용할 수 없어 런처를 열 수 없습니다.`n`n$reason" }
+
+    $vault = Read-Vault
+    $state = [D2RHello]::KeyState()
+    if ($vault -and $state -eq 1) {
+        $wrapped = [Convert]::FromBase64String($vault.WrappedKey)
+        while (-not $script:MasterKey) {
+            try {
+                $script:MasterKey = [D2RHello]::Unwrap($wrapped, $Owner, 'D2R 런처: 저장된 계정 정보를 엽니다.')
+            } catch {
+                $he = Get-HelloError $_
+                if ($he -and $he.Cancelled) {
+                    $answer = [Windows.Forms.MessageBox]::Show('Windows Hello 확인이 취소되었습니다. 다시 시도할까요?', 'D2R 런처', 'RetryCancel', 'Question')
+                    if ($answer -ne 'Retry') { throw (New-Object OperationCanceledException) }
+                } elseif ($he -and $he.NoKey) {
+                    $state = 0
+                    break
+                } else {
+                    throw
+                }
+            }
+        }
+        if ($script:MasterKey) {
+            if ($script:MasterKey.Length -ne 32) { $script:MasterKey = $null; throw "vault.json이 손상되었습니다: $VaultPath" }
+            Write-Log 'Windows Hello로 잠금 해제'
+            # 새 방식으로 잠금 해제가 한 번 성공했으므로 이전 방식 백업은 더 필요 없다.
+            if (Test-Path $LegacyBackupPath) {
+                Remove-Item -LiteralPath $LegacyBackupPath
+                Write-Log '이전 방식(DPAPI) 백업 파일 삭제'
+            }
+        }
+    }
+
+    if (-not $script:MasterKey) {
+        if (($vault -and $state -ne 1) -or (Test-SealedSecrets)) {
+            $answer = [Windows.Forms.MessageBox]::Show(
+                "Windows Hello 키를 찾을 수 없거나 사용할 수 없습니다.`n" +
+                "Windows Hello PIN을 재설정했거나 Windows를 다시 설치하면 생길 수 있습니다.`n`n" +
+                "저장된 토큰과 비밀번호를 지우고 새 키를 만들까요?`n" +
+                "(계정 이름, 서버, 게임 폴더 설정은 그대로 남습니다.)",
+                'D2R 런처', 'YesNo', 'Warning')
+            if ($answer -ne 'Yes') { throw (New-Object OperationCanceledException) }
+            Reset-SealedSecrets
+        }
+        $script:MasterKey = New-Vault $Owner
+    }
+    Convert-LegacySecrets
+}
+
+function Lock-Vault {
+    if ($script:MasterKey) { [Array]::Clear($script:MasterKey, 0, $script:MasterKey.Length) }
+    $script:MasterKey = $null
 }
 
 # ======================================================================== 실행 상태
@@ -395,46 +547,6 @@ function Stop-Account($Accounts, $Account) {
     $gamePid = $status.Running[$Account.Name]
     if ([D2RNative]::RequestClose($gamePid)) { Write-Info "$($Account.Name) : 종료 요청을 보냈습니다." }
     else { Write-Info "$($Account.Name) : 창을 찾지 못해 종료 요청을 보내지 못했습니다." }
-}
-
-# ======================================================================== 바로가기
-
-function New-DesktopShortcuts($Accounts) {
-    $desktop = [Environment]::GetFolderPath('Desktop')
-    $shell = New-Object -ComObject WScript.Shell
-    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $base = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
-
-    # 이 런처가 만든 계정 바로가기를 먼저 지운다 (이름이 바뀌었거나 삭제된 계정의 바로가기 정리).
-    foreach ($old in @(Get-ChildItem -Path $desktop -Filter '*.lnk' -ErrorAction SilentlyContinue)) {
-        $existing = $shell.CreateShortcut($old.FullName)
-        if ($existing.Arguments.Contains("-File `"$ScriptPath`"") -and $existing.Arguments.Contains(' -Launch ')) {
-            Remove-Item -LiteralPath $old.FullName
-        }
-    }
-
-    $made = @()
-    $make = {
-        param($FileName, $Arguments, $Icon, $Description)
-        $path = Join-Path $desktop "$FileName.lnk"
-        $lnk = $shell.CreateShortcut($path)
-        $lnk.TargetPath = $powershell
-        $lnk.Arguments = $Arguments
-        $lnk.WorkingDirectory = $ScriptDir
-        $lnk.Description = $Description
-        if ($Icon) { $lnk.IconLocation = "$Icon,0" }
-        $lnk.Save()
-        $path
-    }
-
-    $firstExe = @($Accounts | ForEach-Object { Join-Path $_.GamePath 'D2R.exe' } | Where-Object { Test-Path $_ }) | Select-Object -First 1
-    $made += & $make 'D2R 런처' $base $firstExe 'D2R 다중 계정 런처'
-    foreach ($a in $Accounts) {
-        $exe = Join-Path $a.GamePath 'D2R.exe'
-        if (-not (Test-Path $exe)) { $exe = $firstExe }
-        $made += & $make (Get-DefaultTitle $a.Name) "$base -Launch `"$($a.Name)`"" $exe "D2R 실행: $($a.Name)"
-    }
-    return $made
 }
 
 # ======================================================================== GUI: 계정 설정
@@ -647,7 +759,27 @@ function Show-AccountEditor {
 
 # ======================================================================== GUI: 메인 창
 
+function Test-Cancelled($ErrorRecord) {
+    $e = $ErrorRecord.Exception
+    while ($e) {
+        if ($e -is [OperationCanceledException]) { return $true }
+        $e = $e.InnerException
+    }
+    return $false
+}
+
 function Show-MainWindow {
+    # 런처는 하나만 띄운다. 이미 떠 있으면(트레이 포함) 그 창을 앞으로 불러내고 끝낸다.
+    $createdNew = $false
+    $guiMutex = New-Object System.Threading.Mutex($true, 'Local\D2RLauncher.Gui', [ref]$createdNew)
+    $showEvent = New-Object System.Threading.EventWaitHandle($false, 'AutoReset', 'Local\D2RLauncher.Show')
+    if (-not $createdNew) {
+        [void]$showEvent.Set()
+        $showEvent.Dispose()
+        $guiMutex.Dispose()
+        return
+    }
+
     $script:GuiMode = $true
     [Windows.Forms.Application]::EnableVisualStyles()
 
@@ -673,20 +805,44 @@ function Show-MainWindow {
     $grid.AutoSize = $true
     $root.Controls.Add($grid, 0, 0)
 
+    # 하단 버튼은 오른쪽 정렬
     $buttons = New-Object Windows.Forms.FlowLayoutPanel
     $buttons.AutoSize = $true
+    $buttons.Anchor = 'Right'
     $buttons.Margin = New-Object Windows.Forms.Padding(0, 12, 0, 0)
     $btnAll = New-Object Windows.Forms.Button -Property @{ Text = '꺼진 계정 모두 실행'; AutoSize = $true; Height = 34 }
     $btnSettings = New-Object Windows.Forms.Button -Property @{ Text = '계정 설정'; AutoSize = $true; Height = 34 }
-    $btnShortcuts = New-Object Windows.Forms.Button -Property @{ Text = '바탕화면 바로가기 만들기'; AutoSize = $true; Height = 34 }
-    $buttons.Controls.AddRange(@($btnAll, $btnSettings, $btnShortcuts))
+    $buttons.Controls.AddRange(@($btnAll, $btnSettings))
     $root.Controls.Add($buttons, 0, 1)
 
     $lblMessage = New-Object Windows.Forms.Label -Property @{ AutoSize = $true; ForeColor = [Drawing.Color]::DimGray; MaximumSize = (New-Object Drawing.Size(520, 0)); Margin = (New-Object Windows.Forms.Padding(3, 10, 3, 0)) }
     $root.Controls.Add($lblMessage, 0, 2)
     $script:StatusSink = { param($m) $lblMessage.Text = $m; [Windows.Forms.Application]::DoEvents() }.GetNewClosure()
 
-    $ui = @{ Accounts = $null; Rows = @{}; Busy = $false; Refreshing = $false; Unknown = $null }
+    $ui = @{ Accounts = $null; Rows = @{}; Busy = $true; Refreshing = $false; Unknown = $null; Exiting = $false; TrayHintShown = $false }
+
+    # 트레이 아이콘: 창을 닫아도 런처는 트레이에서 계속 실행되어 Windows Hello 확인 상태를 유지한다.
+    $tray = New-Object Windows.Forms.NotifyIcon
+    $tray.Icon = $(if ($form.Icon) { $form.Icon } else { [Drawing.SystemIcons]::Application })
+    $tray.Text = 'D2R 런처'
+    $menu = New-Object Windows.Forms.ContextMenuStrip
+    $menu.Font = New-Object Drawing.Font('Malgun Gothic', 9.5)
+    $tray.ContextMenuStrip = $menu
+
+    $showForm = {
+        $form.Show()
+        if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
+        $form.Activate()
+    }
+
+    $exitApp = {
+        if ($ui.Busy -and $script:MasterKey) {
+            [void][Windows.Forms.MessageBox]::Show('계정을 실행하는 중입니다. 끝난 뒤에 종료하세요.', 'D2R 런처', 'OK', 'Information')
+            return
+        }
+        $ui.Exiting = $true
+        $form.Close()
+    }
 
     $invokeSafe = {
         param([scriptblock]$Action)
@@ -694,6 +850,11 @@ function Show-MainWindow {
         $ui.Busy = $true
         & $refreshStatus
         try { & $Action } catch { Show-Error $_.Exception.Message } finally { $ui.Busy = $false; & $refreshStatus }
+    }
+
+    $startByName = {
+        param([string]$Name)
+        & $invokeSafe { [void](Start-Account $ui.Accounts (Find-Account $ui.Accounts $Name)) }
     }
 
     $buildRows = {
@@ -717,7 +878,7 @@ function Show-MainWindow {
                     $n = $this.Tag
                     $region = @($Regions.Keys)[$this.SelectedIndex]
                     try {
-                        # 다른 곳(계정 설정, 바로가기)과 어긋나지 않도록 저장된 목록을 다시 읽어 그 계정만 바꾼다.
+                        # 계정 설정 창과 어긋나지 않도록 저장된 목록을 다시 읽어 그 계정만 바꾼다.
                         $all = Get-Accounts
                         $acc = Find-Account $all $n
                         if (-not $acc -or $acc.Region -eq $region) { return }
@@ -732,10 +893,7 @@ function Show-MainWindow {
                 })
             $btnStart = New-Object Windows.Forms.Button -Property @{ Text = '실행'; Width = 70; Height = 32; Tag = $a.Name }
             $btnStop = New-Object Windows.Forms.Button -Property @{ Text = '종료'; Width = 70; Height = 32; Tag = $a.Name }
-            $btnStart.Add_Click({
-                    $n = $this.Tag
-                    & $invokeSafe { [void](Start-Account $ui.Accounts (Find-Account $ui.Accounts $n)) }
-                })
+            $btnStart.Add_Click({ & $startByName $this.Tag })
             $btnStop.Add_Click({
                     $n = $this.Tag
                     $answer = [Windows.Forms.MessageBox]::Show("'$n' 게임을 종료할까요?", 'D2R 런처', 'YesNo', 'Question')
@@ -759,6 +917,7 @@ function Show-MainWindow {
             $status = Get-Status $ui.Accounts
             foreach ($a in $ui.Accounts) {
                 $row = $ui.Rows[$a.Name]
+                if (-not $row) { continue }
                 $running = $status.Running.ContainsKey($a.Name)
                 if ($script:Launching -eq $a.Name) {
                     $row.State.Text = '◐ 시작 중'; $row.State.ForeColor = [Drawing.Color]::DarkOrange
@@ -774,7 +933,7 @@ function Show-MainWindow {
             }
             $btnAll.Enabled = -not $ui.Busy -and $ui.Accounts.Count -gt 0
             $btnSettings.Enabled = -not $ui.Busy
-            $btnShortcuts.Enabled = -not $ui.Busy -and $ui.Accounts.Count -gt 0
+            $tray.Text = "D2R 런처 - 실행 중 $($status.Running.Count)/$($ui.Accounts.Count)"
             if ($status.Unknown -ne $ui.Unknown) {
                 $ui.Unknown = $status.Unknown
                 if ($status.Unknown -gt 0 -and -not $ui.Busy) { $lblMessage.Text = "계정을 알 수 없는 D2R $($status.Unknown)개가 실행 중입니다. (Battle.net에서 켠 클라이언트)" }
@@ -786,6 +945,41 @@ function Show-MainWindow {
         }
     }
 
+    # 트레이 메뉴는 열 때마다 현재 상태로 다시 만든다.
+    $menu.Add_Opening({
+            param($sender, $e)
+            $menu.Items.Clear()
+            $open = New-Object Windows.Forms.ToolStripMenuItem('열기')
+            $open.Font = New-Object Drawing.Font($menu.Font, [Drawing.FontStyle]::Bold)
+            $open.Add_Click({ & $showForm })
+            [void]$menu.Items.Add($open)
+            [void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
+            if ($script:MasterKey -and $ui.Accounts) {
+                $status = Get-Status $ui.Accounts
+                foreach ($a in $ui.Accounts) {
+                    $running = $status.Running.ContainsKey($a.Name)
+                    $item = New-Object Windows.Forms.ToolStripMenuItem($(if ($running) { "● $($a.Name)  (보기)" } else { "○ $($a.Name)  (실행)" }))
+                    $item.Tag = $a.Name
+                    $item.Enabled = -not $ui.Busy
+                    $item.Add_Click({ & $startByName $this.Tag })
+                    [void]$menu.Items.Add($item)
+                }
+                $all = New-Object Windows.Forms.ToolStripMenuItem('꺼진 계정 모두 실행')
+                $all.Enabled = -not $ui.Busy -and $ui.Accounts.Count -gt 0
+                $all.Add_Click({ & $invokeSafe { Start-OfflineAccounts $ui.Accounts } })
+                [void]$menu.Items.Add($all)
+                [void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
+            }
+            $quit = New-Object Windows.Forms.ToolStripMenuItem('종료')
+            $quit.Add_Click({ & $exitApp })
+            [void]$menu.Items.Add($quit)
+            $e.Cancel = $false
+        })
+    $tray.Add_MouseClick({
+            param($sender, $e)
+            if ($e.Button -eq [Windows.Forms.MouseButtons]::Left) { & $showForm }
+        })
+
     $btnAll.Add_Click({ & $invokeSafe { Start-OfflineAccounts $ui.Accounts } })
     $btnSettings.Add_Click({
             if ($ui.Busy) { return }
@@ -793,28 +987,69 @@ function Show-MainWindow {
             & $buildRows
             & $refreshStatus
         })
-    $btnShortcuts.Add_Click({
-            & $invokeSafe {
-                $made = New-DesktopShortcuts $ui.Accounts
-                [void][Windows.Forms.MessageBox]::Show("바탕화면에 바로가기를 만들었습니다.`n`n" + (($made | ForEach-Object { Split-Path -Leaf $_ }) -join "`n"), 'D2R 런처', 'OK', 'Information')
-            }
-        })
 
     $timer = New-Object Windows.Forms.Timer
     $timer.Interval = 2000
     $timer.Add_Tick({ & $refreshStatus })
 
+    # 런처를 다시 실행하면(이미 떠 있을 때) 이 창을 불러낸다.
+    $showTimer = New-Object Windows.Forms.Timer
+    $showTimer.Interval = 300
+    $showTimer.Add_Tick({ if ($showEvent.WaitOne(0)) { & $showForm } })
+
     $form.Add_Shown({
             & $buildRows
             & $refreshStatus
+            $form.Refresh()
+            # 처음 열 때 한 번 Windows Hello로 확인한다.
+            try {
+                Unlock-Vault $form.Handle
+            } catch {
+                if (-not (Test-Cancelled $_)) { Show-Error $_.Exception.Message }
+                $ui.Exiting = $true
+                $form.Close()
+                return
+            }
+            $ui.Busy = $false
+            $tray.Visible = $true
             $timer.Start()
+            $showTimer.Start()
+            & $refreshStatus
+            $form.Activate()
             if ($ui.Accounts.Count -eq 0) { $btnSettings.PerformClick() }
         })
-    $form.Add_FormClosed({ $timer.Stop() })
 
-    [void]$form.ShowDialog()
-    $timer.Dispose()
-    $form.Dispose()
+    # 닫기(X)는 트레이로 숨기기. 완전히 끄는 것은 트레이 메뉴의 [종료].
+    $form.Add_FormClosing({
+            param($sender, $e)
+            if (-not $ui.Exiting -and $e.CloseReason -eq [Windows.Forms.CloseReason]::UserClosing) {
+                $e.Cancel = $true
+                $form.Hide()
+                if (-not $ui.TrayHintShown) {
+                    $ui.TrayHintShown = $true
+                    $tray.ShowBalloonTip(4000, 'D2R 런처', '트레이에서 계속 실행 중입니다. 완전히 끄려면 트레이 아이콘을 우클릭하고 [종료]를 누르세요.', [Windows.Forms.ToolTipIcon]::Info)
+                }
+            }
+        })
+    $form.Add_FormClosed({
+            $timer.Stop()
+            $showTimer.Stop()
+            $tray.Visible = $false
+            Lock-Vault
+        })
+
+    try {
+        [Windows.Forms.Application]::Run($form)
+    } finally {
+        Lock-Vault
+        $tray.Dispose()
+        $timer.Dispose()
+        $showTimer.Dispose()
+        $form.Dispose()
+        $showEvent.Dispose()
+        $guiMutex.ReleaseMutex()
+        $guiMutex.Dispose()
+    }
 }
 
 # ======================================================================== 진입점
@@ -828,23 +1063,32 @@ try {
             '{0,-16} {1,-9} {2,-3} {3}  {4}' -f $a.Name, $a.Auth, $a.Region, $s, $a.GamePath
         }
         if ($status.Unknown -gt 0) { "계정을 알 수 없는 D2R: $($status.Unknown)개" }
-    } elseif ($CreateShortcuts) {
-        New-DesktopShortcuts (Get-Accounts)
     } elseif ($Launch -or $All) {
+        # 명령줄 실행은 매번 Windows Hello로 확인한다.
         $accounts = Get-Accounts
-        if ($All) {
-            Start-OfflineAccounts $accounts
-        } else {
+        $targets = @()
+        if (-not $All) {
             foreach ($n in $Launch) {
                 $a = Find-Account $accounts $n
                 if (-not $a) { throw "'$n' 계정이 없습니다. 등록된 계정: $((@($accounts | ForEach-Object { $_.Name })) -join ', ')" }
-                [void](Start-Account $accounts $a)
+                $targets += $a
             }
+        }
+        Unlock-Vault ([IntPtr]::Zero)
+        try {
+            $accounts = Get-Accounts   # 잠금 해제 중에 이전 방식 값이 옮겨졌을 수 있다.
+            if ($All) {
+                Start-OfflineAccounts $accounts
+            } else {
+                foreach ($t in $targets) { [void](Start-Account $accounts (Find-Account $accounts $t.Name)) }
+            }
+        } finally {
+            Lock-Vault
         }
     } else {
         Show-MainWindow
     }
 } catch {
-    Show-Error $_.Exception.Message
+    if (-not (Test-Cancelled $_)) { Show-Error $_.Exception.Message }
     exit 1
 }
